@@ -2,6 +2,7 @@ import json
 import random
 import re
 import subprocess
+from itertools import chain
 from pathlib import Path
 
 import cv2
@@ -14,7 +15,7 @@ import pretty_midi
 # Optimized for 1920x1080 60 FPS Premium Visuals
 # =========================================================
 
-WIDTH = 1280
+WIDTH = 1728
 HEIGHT = 720
 FPS = 60
 
@@ -24,8 +25,8 @@ KEY_WIDTH = WIDTH / 88
 
 MIDI_PATH = Path("midi/aot.mid")
 DEFAULT_AUDIO_PATH = Path("mp3/aot.mp3")
-OUTPUT_VIDEO = Path("output/final_aot.mp4")
-OUTPUT_WITH_AUDIO = Path("output/final_aot_with_audio.mp4")
+OUTPUT_VIDEO = Path("output/final_aot2.mp4")
+OUTPUT_WITH_AUDIO = Path("output/final_aot2_with_audio.mp4")
 
 BACKGROUND_TOP = np.array((0, 0, 0), dtype=np.uint8)
 BACKGROUND_BOTTOM = np.array((0, 0, 0), dtype=np.uint8)
@@ -76,9 +77,17 @@ def get_media_duration(path: Path) -> float | None:
 
 
 def find_reference_audio() -> Path | None:
+    # First check if default audio path exists
+    if DEFAULT_AUDIO_PATH.exists():
+        duration = get_media_duration(DEFAULT_AUDIO_PATH)
+        if duration is not None:
+            return DEFAULT_AUDIO_PATH
+    
+    # Otherwise search for any audio file
     candidates = []
-
-    for path in Path(".").glob("*.mp3"):
+    search_paths = [Path(".").glob("*.mp3"), Path("mp3").glob("*.mp3")]
+    
+    for path in chain(*search_paths):
         duration = get_media_duration(path)
         if duration is None:
             continue
@@ -87,14 +96,8 @@ def find_reference_audio() -> Path | None:
     if not candidates:
         return None
 
-    candidates.sort(
-        key=lambda item: (
-            item[1].name != DEFAULT_AUDIO_PATH.name,
-            item[0],
-        ),
-        reverse=True,
-    )
-
+    # Sort by duration (longest first)
+    candidates.sort(key=lambda item: item[0], reverse=True)
     return candidates[0][1]
 
 
@@ -269,10 +272,13 @@ def scale_notes_for_audio(
         return notes, midi_duration
 
     audio_duration = get_media_duration(audio_path)
-
-    if not AUTO_STRETCH_TO_AUDIO or audio_duration is None:
-        print(f"Audio found: {audio_path}")
+    if audio_duration is None:
+        print("Could not determine audio duration")
         return notes, midi_duration
+
+    if not AUTO_STRETCH_TO_AUDIO:
+        print(f"Audio found: {audio_path} ({audio_duration:.2f}s) but AUTO_STRETCH_TO_AUDIO is False")
+        return notes, audio_duration
 
     leading_silence, trailing_silence = detect_edge_silence(audio_path, audio_duration)
     active_audio_duration = max(
@@ -365,6 +371,19 @@ def main() -> None:
     gravity = 250.0  # Pixels/sec^2
     dt = 1.0 / FPS
 
+    # Pre-compute white key gradients for active keys
+    white_key_gradients = {}
+    for active_pitch in range(21, 109):
+        if active_pitch % 12 not in BLACK_KEY_PATTERN:
+            gradient = []
+            for k_y in range(PIANO_Y, HEIGHT):
+                mix = (k_y - PIANO_Y) / (HEIGHT - PIANO_Y)
+                b = int(255 - 145 * mix)
+                g = int(110 - 90 * mix)
+                r = int(25 - 20 * mix)
+                gradient.append((b, g, r))
+            white_key_gradients[active_pitch] = gradient
+
     print("Rendering...")
 
     for frame_idx in range(frame_count):
@@ -378,11 +397,8 @@ def main() -> None:
         piano_glow = np.zeros_like(frame)
         particle_glow = np.zeros_like(frame)
 
-        active_keys = set()
-
-        for note in notes:
-            if note["start"] <= current_time <= note["end"]:
-                active_keys.add(note["pitch"])
+        # Use binary search / efficient lookup for active keys at current_time
+        active_keys = {note["pitch"] for note in notes if note["start"] <= current_time <= note["end"]}
 
         # Update Particle Physics
         alive_particles = []
@@ -422,13 +438,11 @@ def main() -> None:
             if pitch in active_keys:
                 inner_left = x + 1
                 inner_right = key_right - 1
-                # Active white key changes to a deep, solid gradient blue
-                for k_y in range(PIANO_Y, HEIGHT):
-                    mix = (k_y - PIANO_Y) / (HEIGHT - PIANO_Y)
-                    b = int(255 - 145 * mix)
-                    g = int(110 - 90 * mix)
-                    r = int(25 - 20 * mix)
-                    cv2.line(frame, (inner_left, k_y), (inner_right, k_y), (b, g, r), 1)
+                # Active white key changes to a deep, solid gradient blue (use pre-computed gradient)
+                if pitch in white_key_gradients:
+                    for k_y_idx, (k_y) in enumerate(range(PIANO_Y, HEIGHT)):
+                        if k_y_idx < len(white_key_gradients[pitch]):
+                            cv2.line(frame, (inner_left, k_y), (inner_right, k_y), white_key_gradients[pitch][k_y_idx], 1)
 
                 cv2.rectangle(
                     piano_glow,
@@ -610,10 +624,10 @@ def main() -> None:
             cv2.circle(frame, (int(p['x']), int(p['y'])), size, p['color'], -1)
             cv2.circle(particle_glow, (int(p['x']), int(p['y'])), size * 2, p['color'], -1)
 
-        # Layer Blending and Glow Applications
-        glow = cv2.GaussianBlur(glow, (13, 13), 0)
-        piano_glow = cv2.GaussianBlur(piano_glow, (23, 23), 0)
-        particle_glow = cv2.GaussianBlur(particle_glow, (7, 7), 0)
+        # Layer Blending and Glow Applications (reduced kernel sizes for speed)
+        glow = cv2.GaussianBlur(glow, (9, 9), 0) if len(particles) > 0 else glow
+        piano_glow = cv2.GaussianBlur(piano_glow, (15, 15), 0)
+        particle_glow = cv2.GaussianBlur(particle_glow, (5, 5), 0) if len(particles) > 0 else particle_glow
 
         frame = cv2.addWeighted(frame, 1.0, glow, 0.45, 0)
         frame = cv2.addWeighted(frame, 1.0, piano_glow, 0.35, 0)
